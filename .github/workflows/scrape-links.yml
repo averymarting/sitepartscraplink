@@ -11,6 +11,10 @@ on:
         description: "Link type to keep (e.g. foodiesposts.com or foodiesposts.com/users)"
         required: false
         default: "foodiesposts.com"
+      card_selector:
+        description: "Card CSS selector (clear it to collect normal links)"
+        required: false
+        default: ".card-container .card"
       target:
         description: "How many links to collect"
         required: true
@@ -40,6 +44,7 @@ jobs:
         env:
           START_URL: ${{ inputs.start_url }}
           LINK_FILTER: ${{ inputs.link_filter }}
+          CARD_SELECTOR: ${{ inputs.card_selector }}
           TARGET: ${{ inputs.target }}
           MAX_PAGES: ${{ inputs.max_pages }}
         run: python scrape_links.py
