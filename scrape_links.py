@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 import sys
 from collections import deque
 from urllib.parse import urlsplit, urlunsplit
@@ -44,6 +45,22 @@ def hrefs(page):
     return page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)")
 
 
+def cards(page, selector):
+    """Read (url, name, id, image) from goToNetwork('url', 'name', 'id') cards."""
+    raw = page.eval_on_selector_all(selector, """els => els.map(e => [
+        e.getAttribute('onclick') || '',
+        e.querySelector('img') ? e.querySelector('img').src : ''])""")
+    result = []
+    for onclick, image in raw:
+        if "goToNetwork" not in onclick:
+            continue
+        args = re.findall(r"'((?:\\.|[^'\\])*)'", onclick)
+        if args:
+            args += ["", ""]
+            result.append((args[0], args[1], args[2], image))
+    return result
+
+
 def main():
     start = clean(with_scheme(os.environ["START_URL"].strip()))
     if not start:
@@ -55,17 +72,35 @@ def main():
         sys.exit("target and max_pages must be 1 or more")
     site = key(start).split("/")[0].split("?")[0]
 
+    selector = os.environ.get("CARD_SELECTOR", "").strip()
     found = {}                      # key -> (url, found_on)
     queue, seen = deque([start]), {key(start)}
     visited = 0
 
     with open(OUT, "w", newline="", encoding="utf-8") as f, sync_playwright() as pw:
         writer = csv.writer(f)
-        writer.writerow(["no", "link", "found_on"])
+        writer.writerow(["no", "link", "name", "id", "image", "found_on"])
         browser = pw.chromium.launch()
         page = browser.new_page(viewport={"width": 1366, "height": 900})
 
+        def save(url, source, name="", wid="", image=""):
+            k = key(url)
+            if (len(found) < target and k not in found
+                    and k != key(start) and matches(url, link_filter)):
+                found[k] = url
+                writer.writerow([len(found), url, name, wid, image, source])
+                f.flush()
+                print(f"[{len(found)}/{target}] {url}", flush=True)
+
+        def items():
+            return cards(page, selector) if selector else hrefs(page)
+
         def collect(source):
+            if selector:
+                for raw, name, wid, image in cards(page, selector):
+                    url = clean(raw)
+                    if url:
+                        save(url, source, name, wid, image)
             for raw in hrefs(page):
                 url = clean(raw)
                 if not url:
@@ -75,12 +110,8 @@ def main():
                 if k.split("/")[0].split("?")[0] == site and k not in seen:
                     seen.add(k)
                     queue.append(url)
-                if (len(found) < target and k not in found
-                        and k != key(start) and matches(url, link_filter)):
-                    found[k] = (url, source)
-                    writer.writerow([len(found), url, source])
-                    f.flush()
-                    print(f"[{len(found)}/{target}] {url}", flush=True)
+                if not selector:
+                    save(url, source)
 
         while queue and len(found) < target and visited < max_pages:
             current = queue.popleft()
@@ -98,7 +129,7 @@ def main():
                     collect(current)
                     if len(found) >= target:
                         break
-                    count = len(set(hrefs(page)))
+                    count = len(set(items()))
                     stale = stale + 1 if count == last else 0
                     last = count
                     if stale >= 3:
