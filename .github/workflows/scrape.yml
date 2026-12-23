@@ -1,45 +1,114 @@
-name: Scrape profiles to Mega
+name: Scrape Links
 
 on:
   workflow_dispatch:
     inputs:
-      workers:
-        description: Pages open in parallel
-        default: "4"
-  push:
-    paths: [links.csv]
+      start_url:
+        description: "Main URL to start from"
+        required: true
+        default: "https://foodiesposts.com"
+      link_filter:
+        description: "Link type to keep (e.g. foodiesposts.com or foodiesposts.com/users)"
+        required: false
+        default: "foodiesposts.com"
+      card_selector:
+        description: "Card CSS selector (clear it to collect normal links)"
+        required: false
+        default: ".card-container .card"
+      target:
+        description: "How many links to collect"
+        required: true
+        default: "10"
+      max_pages:
+        description: "Safety limit: max pages to open"
+        required: false
+        default: "50"
 
 concurrency:
-  group: profile-scraper
+  group: link-scraper
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
 
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install
+
+      - name: Install Playwright
         run: |
-          pip install playwright openpyxl
+          pip install playwright
           playwright install --with-deps chromium
-          curl -fsSL https://rclone.org/install.sh | sudo bash
-      - name: Write rclone config
+
+      - name: Back up existing links
+        run: if [ -f links.csv ]; then cp links.csv /tmp/old_links.csv; fi
+
+      - name: Scrape links
         env:
-          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          START_URL: ${{ inputs.start_url }}
+          LINK_FILTER: ${{ inputs.link_filter }}
+          CARD_SELECTOR: ${{ inputs.card_selector }}
+          TARGET: ${{ inputs.target }}
+          MAX_PAGES: ${{ inputs.max_pages }}
+        run: python scrape_links.py
+
+      - name: Merge old and new links
+        if: always()
         run: |
-          mkdir -p ~/.config/rclone
-          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
-      - name: Scrape and upload
+          python - <<'EOF'
+          import csv, os
+          header, rows, seen = None, [], set()
+          for path in ("/tmp/old_links.csv", "links.csv"):
+              if not os.path.exists(path):
+                  continue
+              with open(path, newline="", encoding="utf-8-sig") as f:
+                  for row in csv.reader(f):
+                      if not row:
+                          continue
+                      url = next((c.strip() for c in row if c.strip().startswith("http")), None)
+                      if url is None:
+                          header = header or row
+                      elif url not in seen:
+                          seen.add(url)
+                          rows.append(row)
+          if header or rows:
+              with open("links.csv", "w", newline="", encoding="utf-8") as f:
+                  w = csv.writer(f)
+                  if header:
+                      w.writerow(header)
+                  w.writerows(rows)
+          print(f"Total unique links: {len(rows)}")
+          EOF
+
+      - name: Commit links and start Mega workflow
         env:
-          WORKERS: ${{ inputs.workers || '4' }}
-        run: python scrape.py
-      - name: Keep failure screenshots
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f links.csv ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f links.csv
+          if git diff --cached --quiet; then
+            echo "No new links"
+            exit 0
+          fi
+          git commit -m "Add new links"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          gh workflow run "Scrape profiles to Mega" --ref "$GITHUB_REF_NAME"
+
+      - name: Upload CSV
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: debug
-          path: output/debug
-          if-no-files-found: ignore
+          name: links-csv
+          path: links.csv
+          if-no-files-found: warn
