@@ -6,13 +6,21 @@ from urllib.parse import urlparse
 from openpyxl import Workbook
 from playwright.async_api import async_playwright
 
-REMOTE = os.getenv("REMOTE", "mega:foodiesposts")
+FOLDER = os.getenv("MEGA_FOLDER", "foodiesposts")
+LIMIT = int(float(os.getenv("LIMIT_GB") or 19.8) * 1024**3)
 WORKERS = int(os.getenv("WORKERS") or 4)
 BATCH = 20
 OUT = Path("output")
-FIELDS = ["link", "status", "full_name", "username", "bio", "description",
-          "profile_url", "cover_url", "avatar_file", "cover_file",
-          "error", "scraped_at"]
+FILE_COLUMNS = ("avatar_file", "cover_file")
+FIELDS = ["link", "status", "mega_account", "full_name", "username", "bio",
+          "description", "profile_url", "cover_url", "avatar_file",
+          "cover_file", "error", "scraped_at"]
+
+
+def clean_link(link):
+    """Same profile = same key (ignores ?query, #part and trailing /)."""
+    u = urlparse(link.strip())
+    return f"{u.scheme}://{u.netloc.lower()}{u.path.rstrip('/')}"
 
 
 def read_links():
@@ -20,9 +28,8 @@ def read_links():
     with open("links.csv", newline="", encoding="utf-8-sig") as f:
         for row in csv.reader(f):
             for cell in row:
-                cell = cell.strip()
-                if cell.startswith("http"):
-                    links.append(cell)
+                if cell.strip().startswith("http"):
+                    links.append(clean_link(cell))
     return list(dict.fromkeys(links))
 
 
@@ -37,20 +44,128 @@ def plain(text):
 
 
 def rclone(*args):
-    return subprocess.run(["rclone", *args], check=True,
-                          capture_output=True, text=True).stdout
+    res = subprocess.run(["rclone", *args], capture_output=True, text=True)
+    if res.returncode:
+        print(f"rclone {args[0]} failed:\n{res.stderr.strip()}", flush=True)
+        res.check_returncode()
+    return res.stdout
 
 
-def load_previous():
-    rclone("mkdir", REMOTE)
-    if "scraped_data.csv" not in rclone("lsf", REMOTE, "--files-only").splitlines():
-        return {}
-    rclone("copyto", f"{REMOTE}/scraped_data.csv", str(OUT / "scraped_data.csv"))
-    with open(OUT / "scraped_data.csv", newline="", encoding="utf-8-sig") as f:
-        return {r["link"]: r for r in csv.DictReader(f)}
+# ---------- Mega accounts ----------
+
+def find_accounts():
+    """Every 'type = mega' remote in the rclone config, as {name: email}."""
+    conf = json.loads(rclone("config", "dump"))
+    names = [n for n, c in conf.items() if c.get("type") == "mega"]
+    names.sort(key=lambda n: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", n)])
+    if not names:
+        raise SystemExit("No Mega remotes found. Check the RCLONE_CONF secret.")
+    return {n: conf[n].get("user", n) for n in names}
 
 
-def save(rows):
+class Mega:
+    def __init__(self):
+        self.accounts = find_accounts()
+        self.used = {}      # remote -> bytes used
+        self.broken = set()
+
+    def pick(self, size, preferred_email=""):
+        """First account with room. Tries the row's previous account first."""
+        names = sorted(self.accounts, key=lambda n: self.accounts[n] != preferred_email)
+        for name in names:
+            if name in self.broken:
+                continue
+            if name not in self.used:
+                try:
+                    self.used[name] = json.loads(rclone("about", f"{name}:", "--json"))["used"]
+                except Exception:
+                    print(f"Skipping {name}: cannot read it", flush=True)
+                    self.broken.add(name)
+                    continue
+            if self.used[name] + size <= LIMIT:
+                self.used[name] += size
+                return name
+        return None
+
+    def upload(self, rows):
+        """Upload each row's images and write the account email on the row."""
+        groups = {}
+        for row in rows:
+            files = [row[c] for c in FILE_COLUMNS if row.get(c)]
+            if not files:
+                continue
+            size = sum((OUT / f).stat().st_size for f in files)
+            name = self.pick(size, row.get("old_account", ""))
+            if name is None:
+                not_uploaded(row, "no Mega account with free space")
+                continue
+            groups.setdefault(name, []).append((row, files))
+
+        for name, items in groups.items():
+            listing = OUT / "upload_list.txt"
+            listing.write_text("".join(f"{f}\n" for _, files in items for f in files), encoding="utf-8")
+            try:
+                rclone("copy", str(OUT), f"{name}:{FOLDER}", "--files-from", str(listing))
+            except subprocess.CalledProcessError:
+                self.broken.add(name)
+                for row, _ in items:
+                    not_uploaded(row, f"upload to {name} failed")
+                continue
+            for row, files in items:
+                row["mega_account"] = self.accounts[name]
+                for f in files:
+                    (OUT / f).unlink(missing_ok=True)
+            print(f"Uploaded {len(items)} profiles to {name} ({self.accounts[name]})", flush=True)
+
+
+def not_uploaded(row, reason):
+    for c in FILE_COLUMNS:
+        row[c] = ""
+    row["status"] = "failed"      # retried on the next run
+    row["error"] = reason
+
+
+# ---------- Sheet ----------
+
+def load_previous(mega):
+    """Load old rows. Looks on the first account, then the others."""
+    first = next(iter(mega.accounts))
+    rclone("mkdir", f"{first}:{FOLDER}")
+    for name in mega.accounts:
+        try:
+            files = rclone("lsf", f"{name}:", "-R", "--files-only",
+                           "--include", f"/{FOLDER}/scraped_data.csv")
+        except subprocess.CalledProcessError:
+            if name == first:
+                raise       # never start empty just because login failed
+            continue
+        if files.strip():
+            print(f"Continuing from the sheet on {name}", flush=True)
+            rclone("copyto", f"{name}:{FOLDER}/scraped_data.csv", str(OUT / "scraped_data.csv"))
+            with open(OUT / "scraped_data.csv", newline="", encoding="utf-8-sig") as f:
+                return {clean_link(r["link"]): r for r in csv.DictReader(f)}
+    print("No old sheet found, starting a new one", flush=True)
+    return {}
+
+
+def backfill(rows, mega):
+    """Fill mega_account on old rows by checking where their files really are."""
+    missing = [r for r in rows.values()
+               if not r.get("mega_account") and any(r.get(c) for c in FILE_COLUMNS)]
+    for name, email in mega.accounts.items():
+        if not missing:
+            return
+        try:
+            found = set(rclone("lsf", f"{name}:{FOLDER}", "-R", "--files-only").splitlines())
+        except subprocess.CalledProcessError:
+            continue
+        for row in missing:
+            if any(row.get(c) in found for c in FILE_COLUMNS):
+                row["mega_account"] = email
+        missing = [r for r in missing if not r.get("mega_account")]
+
+
+def save(rows, mega):
     with open(OUT / "scraped_data.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
         w.writeheader()
@@ -64,7 +179,12 @@ def save(rows):
         for cell in ws[ws.max_row]:
             cell.data_type = "s"  # never treat scraped text as a formula
     wb.save(OUT / "scraped_data.xlsx")
+    first = next(iter(mega.accounts))
+    for name in ("scraped_data.csv", "scraped_data.xlsx"):
+        rclone("copyto", str(OUT / name), f"{first}:{FOLDER}/{name}")
 
+
+# ---------- Scraping ----------
 
 async def json_ld(page):
     for raw in await page.locator('script[type="application/ld+json"]').all_text_contents():
@@ -129,8 +249,7 @@ async def scrape(context, link, sem):
                 if not url:
                     continue
                 try:
-                    suffix = folder[:-1]
-                    row[column] = await download(context, url, folder, f"{safe}_{suffix}", link)
+                    row[column] = await download(context, url, folder, f"{safe}_{folder[:-1]}", link)
                 except Exception as e:
                     errors.append(str(e)[:150])
             row["status"] = "partial" if errors else "done"
@@ -147,26 +266,46 @@ async def scrape(context, link, sem):
         return row
 
 
+def merge(old, new):
+    """A retry never wipes what an earlier run already saved."""
+    merged = {**old, **{k: v for k, v in new.items() if v}}
+    merged["error"] = new.get("error", "")
+    if old.get("mega_account") and merged.get("mega_account") != old["mega_account"]:
+        for c in FILE_COLUMNS:
+            merged[c] = new.get(c, "")
+    return merged
+
+
 async def main():
     for d in ("avatars", "covers", "debug"):
         (OUT / d).mkdir(parents=True, exist_ok=True)
-    rows = load_previous()
+    mega = Mega()
+    print(f"{len(mega.accounts)} Mega accounts: {', '.join(mega.accounts)}", flush=True)
+    rows = load_previous(mega)
+    backfill(rows, mega)
     todo = [l for l in read_links() if rows.get(l, {}).get("status") != "done"]
-    print(f"{len(todo)} profiles to scrape, {WORKERS} in parallel")
+    print(f"{len(rows)} already in sheet, {len(todo)} to scrape, {WORKERS} in parallel", flush=True)
+    if not todo:
+        if rows:
+            save(rows, mega)
+        return
 
     async with async_playwright() as p:
         browser = await p.chromium.launch()
         context = await browser.new_context(viewport={"width": 1280, "height": 900}, locale="en-US")
         sem = asyncio.Semaphore(WORKERS)
         for i in range(0, len(todo), BATCH):
-            for row in await asyncio.gather(*(scrape(context, l, sem) for l in todo[i:i + BATCH])):
-                rows[row["link"]] = row
+            batch = await asyncio.gather(*(scrape(context, l, sem) for l in todo[i:i + BATCH]))
+            for row in batch:
+                row["old_account"] = rows.get(row["link"], {}).get("mega_account", "")
             # images first, so the sheet never lists a file that is not on Mega
-            for folder in ("avatars", "covers"):
-                rclone("copy", str(OUT / folder), f"{REMOTE}/{folder}")
-            save(rows)
-            for name in ("scraped_data.csv", "scraped_data.xlsx"):
-                rclone("copyto", str(OUT / name), f"{REMOTE}/{name}")
+            mega.upload(batch)
+            for row in batch:
+                row.pop("old_account", None)
+                rows[row["link"]] = merge(rows.get(row["link"], {}), row)
+            save(rows, mega)
+            if mega.pick(1) is None:
+                raise SystemExit("All Mega accounts are full or unavailable. Add another account.")
         await browser.close()
 
 
