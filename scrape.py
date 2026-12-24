@@ -216,6 +216,22 @@ async def download(context, url, folder, name, referer):
     return f"{folder}/{path.name}"
 
 
+async def open_profile(page, link):
+    """Open the page. Returns False at once for the 'page is not available' screen.
+    Slow pages get 3 tries with longer waits each time."""
+    for attempt, seconds in enumerate((90, 120, 150), 1):
+        try:
+            await page.goto(link, wait_until="domcontentloaded", timeout=seconds * 1000)
+            # whichever appears first: the profile or the 404 box
+            await page.wait_for_selector(".g-user-name, .b-wrapper-404", timeout=seconds * 1000)
+            return not await page.locator(".b-wrapper-404").count()
+        except Exception as e:
+            if attempt == 3:
+                raise
+            print(f"retry {attempt}: {link} ({str(e).splitlines()[0][:80]})", flush=True)
+            await page.wait_for_timeout(5000 * attempt)
+
+
 async def scrape(context, link, sem):
     async with sem:
         slug = re.sub(r"[^\w.-]", "_", urlparse(link).path.rstrip("/").split("/")[-1])
@@ -223,8 +239,10 @@ async def scrape(context, link, sem):
                "scraped_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         page = await context.new_page()
         try:
-            await page.goto(link, wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_selector(".g-user-name", timeout=45000)
+            if not await open_profile(page, link):
+                row.update(status="not_found", error="page not available")
+                print("not_found", link, flush=True)
+                return row
             more = page.locator("button.link-trunc").first
             if await more.count():
                 await more.click(timeout=5000)
@@ -290,7 +308,7 @@ async def main():
             if not (r.get("status") == "failed"
                     and re.search(r"\.(jpe?g|png|webp|gif)$", l, re.I))}
     backfill(rows, mega)
-    todo = [l for l in read_links() if rows.get(l, {}).get("status") != "done"]
+    todo = [l for l in read_links() if rows.get(l, {}).get("status") not in ("done", "not_found")]
     print(f"{len(rows)} already in sheet, {len(todo)} to scrape, {WORKERS} in parallel", flush=True)
     if not todo:
         if rows:
