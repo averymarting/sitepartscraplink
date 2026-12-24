@@ -29,7 +29,7 @@ jobs:
 
       - name: Install
         run: |
-          pip install playwright openpyxl pandas
+          pip install playwright openpyxl
           playwright install --with-deps chromium
           curl -fsSL https://rclone.org/install.sh | sudo bash
 
@@ -43,9 +43,9 @@ jobs:
 
       - name: Check Mega accounts
         run: |
-          for r in mega1 mega2 mega3; do
+          for r in $(rclone listremotes); do
             echo "== $r"
-            rclone about "$r:"
+            rclone about "$r" || echo "WARNING: cannot open $r"
           done
 
       - name: Scrape and upload
