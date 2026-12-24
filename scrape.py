@@ -24,12 +24,15 @@ def clean_link(link):
 
 
 def read_links():
-    links = []
+    """Read only the 'link' (or 'links') column of links.csv."""
     with open("links.csv", newline="", encoding="utf-8-sig") as f:
-        for row in csv.reader(f):
-            for cell in row:
-                if cell.strip().startswith("http"):
-                    links.append(clean_link(cell))
+        reader = csv.DictReader(f)
+        names = reader.fieldnames or []
+        column = next((n for n in names if n.strip().lower() in ("link", "links")), None)
+        if column is None:
+            raise SystemExit(f"links.csv has no 'link' column. Its first line is: {names}")
+        links = [clean_link(r[column]) for r in reader
+                 if (r[column] or "").strip().startswith("http")]
     return list(dict.fromkeys(links))
 
 
@@ -282,6 +285,10 @@ async def main():
     mega = Mega()
     print(f"{len(mega.accounts)} Mega accounts: {', '.join(mega.accounts)}", flush=True)
     rows = load_previous(mega)
+    # remove the failed image-URL rows that earlier runs added
+    rows = {l: r for l, r in rows.items()
+            if not (r.get("status") == "failed"
+                    and re.search(r"\.(jpe?g|png|webp|gif)$", l, re.I))}
     backfill(rows, mega)
     todo = [l for l in read_links() if rows.get(l, {}).get("status") != "done"]
     print(f"{len(rows)} already in sheet, {len(todo)} to scrape, {WORKERS} in parallel", flush=True)
