@@ -74,6 +74,7 @@ class Mega:
         self.used = {}      # remote -> bytes used
         self.limit = {}     # remote -> bytes allowed
         self.broken = set()
+        self.skipped = set()  # links with nothing to add to the sheet
 
     def pick(self, size, preferred_email=""):
         """First account with room. Tries the row's previous account first."""
@@ -160,6 +161,16 @@ def load_previous(mega):
     return {}
 
 
+def load_skipped(mega):
+    """Links that are not found or have no images, kept outside the sheet."""
+    first = next(iter(mega.accounts))
+    found = rclone("lsf", f"{first}:", "-R", "--files-only",
+                   "--include", f"/{FOLDER}/skipped_links.txt")
+    if found.strip():
+        rclone("copyto", f"{first}:{FOLDER}/skipped_links.txt", str(OUT / "skipped_links.txt"))
+        mega.skipped.update((OUT / "skipped_links.txt").read_text(encoding="utf-8").split())
+
+
 def backfill(rows, mega):
     """Fill mega_account on old rows by checking where their files really are."""
     missing = [r for r in rows.values()
@@ -178,21 +189,29 @@ def backfill(rows, mega):
 
 
 def save(rows, mega):
+    """The sheet gets only rows that are done AND uploaded to Mega."""
+    for link, r in rows.items():
+        no_images = not any(r.get(c) for c in FILE_COLUMNS)
+        if r.get("status") == "not_found" or (r.get("status") == "done" and no_images):
+            mega.skipped.add(link)
+    clean = [r for r in rows.values()
+             if r.get("status") == "done" and r.get("mega_account")]
+    (OUT / "skipped_links.txt").write_text("\n".join(sorted(mega.skipped)) + "\n", encoding="utf-8")
     with open(OUT / "scraped_data.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
         w.writeheader()
-        w.writerows(rows.values())
+        w.writerows(clean)
     wb = Workbook()
     ws = wb.active
     ws.title = "Creators"
     ws.append(FIELDS)
-    for r in rows.values():
+    for r in clean:
         ws.append([r.get(k, "") for k in FIELDS])
         for cell in ws[ws.max_row]:
             cell.data_type = "s"  # never treat scraped text as a formula
     wb.save(OUT / "scraped_data.xlsx")
     first = next(iter(mega.accounts))
-    for name in ("scraped_data.csv", "scraped_data.xlsx"):
+    for name in ("skipped_links.txt", "scraped_data.csv", "scraped_data.xlsx"):
         rclone("copyto", str(OUT / name), f"{first}:{FOLDER}/{name}")
 
 
@@ -317,7 +336,8 @@ async def main():
             if not (r.get("status") == "failed"
                     and re.search(r"\.(jpe?g|png|webp|gif)$", l, re.I))}
     backfill(rows, mega)
-    todo = [l for l in read_links() if rows.get(l, {}).get("status") not in ("done", "not_found")]
+    load_skipped(mega)
+    todo = [l for l in read_links() if rows.get(l, {}).get("status") != "done" and l not in mega.skipped]
     print(f"{len(rows)} already in sheet, {len(todo)} to scrape, {WORKERS} in parallel", flush=True)
     if not todo:
         if rows:
@@ -333,7 +353,7 @@ async def main():
             for row in batch:
                 row["old_account"] = rows.get(row["link"], {}).get("mega_account", "")
             # images first, so the sheet never lists a file that is not on Mega
-            mega.upload(batch)
+            mega.upload([r for r in batch if r["status"] == "done"])
             for row in batch:
                 row.pop("old_account", None)
                 rows[row["link"]] = merge(rows.get(row["link"], {}), row)
