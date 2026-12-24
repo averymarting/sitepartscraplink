@@ -7,10 +7,10 @@ from openpyxl import Workbook
 from playwright.async_api import async_playwright
 
 FOLDER = os.getenv("MEGA_FOLDER", "foodiesposts")
-LIMIT = int(float(os.getenv("LIMIT_GB") or 19.8) * 1024**3)
+FULL_PERCENT = float(os.getenv("FULL_PERCENT") or 95)  # switch account at this % used
 WORKERS = int(os.getenv("WORKERS") or 4)
 BATCH = 20
-WAIT_MS = 30000    # wait per try
+WAIT_MS = 15000    # wait per try, and pause before the next try
 TRIES = 5          # tries per page
 OUT = Path("output")
 FILE_COLUMNS = ("avatar_file", "cover_file")
@@ -72,6 +72,7 @@ class Mega:
     def __init__(self):
         self.accounts = find_accounts()
         self.used = {}      # remote -> bytes used
+        self.limit = {}     # remote -> bytes allowed
         self.broken = set()
 
     def pick(self, size, preferred_email=""):
@@ -82,45 +83,51 @@ class Mega:
                 continue
             if name not in self.used:
                 try:
-                    self.used[name] = json.loads(rclone("about", f"{name}:", "--json"))["used"]
+                    about = json.loads(rclone("about", f"{name}:", "--json"))
+                    self.used[name] = about["used"]
+                    total = about.get("total") or 20 * 1024**3
+                    self.limit[name] = total * FULL_PERCENT / 100
+                    print(f"{name}: {about['used'] / total:.0%} used", flush=True)
                 except Exception:
                     print(f"Skipping {name}: cannot read it", flush=True)
                     self.broken.add(name)
                     continue
-            if self.used[name] + size <= LIMIT:
+            if self.used[name] + size <= self.limit[name]:
                 self.used[name] += size
                 return name
         return None
 
     def upload(self, rows):
-        """Upload each row's images and write the account email on the row."""
-        groups = {}
-        for row in rows:
-            files = [row[c] for c in FILE_COLUMNS if row.get(c)]
-            if not files:
-                continue
-            size = sum((OUT / f).stat().st_size for f in files)
-            name = self.pick(size, row.get("old_account", ""))
-            if name is None:
-                not_uploaded(row, "no Mega account with free space")
-                continue
-            groups.setdefault(name, []).append((row, files))
+        """Upload each row's images and write the account email on the row.
+        If one account fails, its rows move on to the next account."""
+        pending = [(r, [r[c] for c in FILE_COLUMNS if r.get(c)]) for r in rows]
+        pending = [(r, files) for r, files in pending if files]
+        while pending:
+            groups = {}
+            for row, files in pending:
+                size = sum((OUT / f).stat().st_size for f in files)
+                name = self.pick(size, row.get("old_account", ""))
+                if name is None:
+                    not_uploaded(row, "no Mega account with free space")
+                    continue
+                groups.setdefault(name, []).append((row, files))
 
-        for name, items in groups.items():
-            listing = OUT / "upload_list.txt"
-            listing.write_text("".join(f"{f}\n" for _, files in items for f in files), encoding="utf-8")
-            try:
-                rclone("copy", str(OUT), f"{name}:{FOLDER}", "--files-from", str(listing))
-            except subprocess.CalledProcessError:
-                self.broken.add(name)
-                for row, _ in items:
-                    not_uploaded(row, f"upload to {name} failed")
-                continue
-            for row, files in items:
-                row["mega_account"] = self.accounts[name]
-                for f in files:
-                    (OUT / f).unlink(missing_ok=True)
-            print(f"Uploaded {len(items)} profiles to {name} ({self.accounts[name]})", flush=True)
+            pending = []
+            for name, items in groups.items():
+                listing = OUT / "upload_list.txt"
+                listing.write_text("".join(f"{f}\n" for _, files in items for f in files), encoding="utf-8")
+                try:
+                    rclone("copy", str(OUT), f"{name}:{FOLDER}", "--files-from", str(listing))
+                except subprocess.CalledProcessError:
+                    print(f"{name} failed, trying the next account", flush=True)
+                    self.broken.add(name)
+                    pending += items
+                    continue
+                for row, files in items:
+                    row["mega_account"] = self.accounts[name]
+                    for f in files:
+                        (OUT / f).unlink(missing_ok=True)
+                print(f"Uploaded {len(items)} profiles to {name} ({self.accounts[name]})", flush=True)
 
 
 def not_uploaded(row, reason):
@@ -220,7 +227,7 @@ async def download(context, url, folder, name, referer):
 
 async def open_profile(page, link):
     """Open the page. Returns False at once for the 'page is not available' screen.
-    Slow pages get TRIES tries of WAIT_MS each, with a longer pause each time."""
+    Slow pages get TRIES tries of WAIT_MS each, with a WAIT_MS pause between them."""
     for attempt in range(1, TRIES + 1):
         try:
             await page.goto(link, wait_until="domcontentloaded", timeout=WAIT_MS)
@@ -231,7 +238,7 @@ async def open_profile(page, link):
             if attempt == TRIES:
                 raise
             print(f"retry {attempt}: {link} ({str(e).splitlines()[0][:80]})", flush=True)
-            await page.wait_for_timeout(30000 * attempt)
+            await page.wait_for_timeout(WAIT_MS)
 
 
 async def scrape(context, link, sem):
@@ -247,7 +254,7 @@ async def scrape(context, link, sem):
                 return row
             more = page.locator("button.link-trunc").first
             if await more.count():
-                await more.click(timeout=30000)
+                await more.click(timeout=5000)
                 await page.wait_for_timeout(700)
 
             person = await json_ld(page)
