@@ -10,6 +10,8 @@ FOLDER = os.getenv("MEGA_FOLDER", "foodiesposts")
 LIMIT = int(float(os.getenv("LIMIT_GB") or 19.8) * 1024**3)
 WORKERS = int(os.getenv("WORKERS") or 4)
 BATCH = 20
+WAIT_MS = 30000    # wait per try
+TRIES = 5          # tries per page
 OUT = Path("output")
 FILE_COLUMNS = ("avatar_file", "cover_file")
 FIELDS = ["link", "status", "mega_account", "full_name", "username", "bio",
@@ -218,15 +220,15 @@ async def download(context, url, folder, name, referer):
 
 async def open_profile(page, link):
     """Open the page. Returns False at once for the 'page is not available' screen.
-    Slow pages get 3 tries with longer waits each time."""
-    for attempt, seconds in enumerate((90, 120, 150), 1):
+    Slow pages get TRIES tries of WAIT_MS each, with a longer pause each time."""
+    for attempt in range(1, TRIES + 1):
         try:
-            await page.goto(link, wait_until="domcontentloaded", timeout=seconds * 1000)
+            await page.goto(link, wait_until="domcontentloaded", timeout=WAIT_MS)
             # whichever appears first: the profile or the 404 box
-            await page.wait_for_selector(".g-user-name, .b-wrapper-404", timeout=seconds * 1000)
+            await page.wait_for_selector(".g-user-name, .b-wrapper-404", timeout=WAIT_MS)
             return not await page.locator(".b-wrapper-404").count()
         except Exception as e:
-            if attempt == 3:
+            if attempt == TRIES:
                 raise
             print(f"retry {attempt}: {link} ({str(e).splitlines()[0][:80]})", flush=True)
             await page.wait_for_timeout(5000 * attempt)
