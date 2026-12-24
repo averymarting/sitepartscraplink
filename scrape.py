@@ -231,7 +231,7 @@ async def open_profile(page, link):
             if attempt == TRIES:
                 raise
             print(f"retry {attempt}: {link} ({str(e).splitlines()[0][:80]})", flush=True)
-            await page.wait_for_timeout(5000 * attempt)
+            await page.wait_for_timeout(30000 * attempt)
 
 
 async def scrape(context, link, sem):
@@ -247,7 +247,7 @@ async def scrape(context, link, sem):
                 return row
             more = page.locator("button.link-trunc").first
             if await more.count():
-                await more.click(timeout=5000)
+                await more.click(timeout=30000)
                 await page.wait_for_timeout(700)
 
             person = await json_ld(page)
