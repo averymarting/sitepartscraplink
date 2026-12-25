@@ -1,4 +1,4 @@
-import asyncio, csv, json, os, re, subprocess
+import asyncio, csv, json, os, re, subprocess, time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -10,6 +10,8 @@ FOLDER = os.getenv("MEGA_FOLDER", "foodiesposts")
 FULL_PERCENT = float(os.getenv("FULL_PERCENT") or 90)  # switch account at this % used
 WORKERS = int(os.getenv("WORKERS") or 4)
 BATCH = 20
+RUN_MINUTES = 300  # stop cleanly before GitHub's time limit, then continue
+MAX_FAILS = 3      # give up on a link after failing in this many runs
 WAIT_MS = 15000    # wait per try, and pause before the next try
 TRIES = 5          # tries per page
 OUT = Path("output")
@@ -76,6 +78,7 @@ class Mega:
         self.broken = set()
         self.cleaned = set()  # bins already emptied in this run
         self.sheet = None     # account that took the sheet last
+        self.fails = {}      # link -> number of failed tries
         self.skipped = set()  # links with nothing to add to the sheet
 
     def empty_bin(self, name):
@@ -203,6 +206,21 @@ def load_skipped(mega):
         mega.skipped.update(path.read_text(encoding="utf-8").split())
 
 
+def load_fails(mega):
+    if os.getenv("RETRY_FAILED") == "true":
+        return
+    for path in fetch(mega, "failed_links.json"):
+        for link, n in json.loads(path.read_text(encoding="utf-8")).items():
+            mega.fails[link] = max(n, mega.fails.get(link, 0))
+
+
+def report(more):
+    """Tells the workflow whether to start another run."""
+    if os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"more={'true' if more else 'false'}\n")
+
+
 def backfill(rows, mega):
     """Fill mega_account on old rows by checking where their files really are."""
     missing = [r for r in rows.values()
@@ -229,6 +247,7 @@ def save(rows, mega):
     clean = [r for r in rows.values()
              if r.get("status") == "done" and r.get("mega_account")]
     (OUT / "skipped_links.txt").write_text("\n".join(sorted(mega.skipped)) + "\n", encoding="utf-8")
+    (OUT / "failed_links.json").write_text(json.dumps(mega.fails), encoding="utf-8")
     with open(OUT / "scraped_data.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
         w.writeheader()
@@ -250,7 +269,8 @@ def save_to_mega(mega):
     for name in sorted(mega.accounts, key=lambda n: n != mega.sheet) if mega.sheet else mega.accounts:
         for retry in (False, True):
             try:
-                for filename in ("skipped_links.txt", "scraped_data.csv", "scraped_data.xlsx"):
+                for filename in ("skipped_links.txt", "failed_links.json",
+                                 "scraped_data.csv", "scraped_data.xlsx"):
                     # hard delete: replaced copies never go to the rubbish bin
                     rclone("copyto", str(OUT / filename), f"{name}:{FOLDER}/{filename}",
                            "--mega-hard-delete")
@@ -387,13 +407,19 @@ async def main():
                     and re.search(r"\.(jpe?g|png|webp|gif)$", l, re.I))}
     backfill(rows, mega)
     load_skipped(mega)
-    todo = [l for l in read_links() if rows.get(l, {}).get("status") != "done" and l not in mega.skipped]
+    load_fails(mega)
+    todo = [l for l in read_links()
+            if rows.get(l, {}).get("status") != "done" and l not in mega.skipped
+            and mega.fails.get(l, 0) < MAX_FAILS]
+    todo.sort(key=lambda l: mega.fails.get(l, 0))   # new links first, retries last
     print(f"{len(rows)} already in sheet, {len(todo)} to scrape, {WORKERS} in parallel", flush=True)
     if not todo:
         if rows:
             save(rows, mega)
+        report(False)
         return
 
+    started, attempted, succeeded = time.monotonic(), 0, 0
     async with async_playwright() as p:
         browser = await p.chromium.launch()
         context = await browser.new_context(viewport={"width": 1280, "height": 900}, locale="en-US")
@@ -406,11 +432,27 @@ async def main():
             mega.upload([r for r in batch if r["status"] == "done"])
             for row in batch:
                 row.pop("old_account", None)
+                if row["status"] in ("done", "not_found"):
+                    succeeded += 1
+                    mega.fails.pop(row["link"], None)
+                elif "Mega" not in row.get("error", ""):   # a full account is not the link's fault
+                    mega.fails[row["link"]] = mega.fails.get(row["link"], 0) + 1
                 rows[row["link"]] = merge(rows.get(row["link"], {}), row)
+            attempted += len(batch)
             save(rows, mega)
             if mega.pick(1) is None:
                 raise SystemExit("All Mega accounts are full or unavailable. Add another account.")
+            if time.monotonic() - started > RUN_MINUTES * 60:
+                print("Time limit for this run reached", flush=True)
+                break
         await browser.close()
+
+    left = len(todo) - attempted
+    left += sum(0 < mega.fails.get(l, 0) < MAX_FAILS for l in todo[:attempted])
+    print(f"{succeeded} finished in this run, {left} left", flush=True)
+    if left and not succeeded:
+        print("Nothing succeeded, so not restarting. The site may be down or blocking.", flush=True)
+    report(left > 0 and succeeded > 0)
 
 
 if __name__ == "__main__":
