@@ -53,6 +53,16 @@ jobs:
           WORKERS: ${{ inputs.workers || '4' }}
         run: python scrape.py
 
+      - name: Keep a copy of the sheet
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheet
+          path: |
+            output/scraped_data.csv
+            output/scraped_data.xlsx
+          if-no-files-found: ignore
+
       - name: Keep failure screenshots
         if: always()
         uses: actions/upload-artifact@v4
