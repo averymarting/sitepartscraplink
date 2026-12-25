@@ -5,7 +5,11 @@ on:
     inputs:
       workers:
         description: Pages open in parallel
-        default: "4"
+        default: "2"
+      retry_failed:
+        description: Try given-up links again
+        type: boolean
+        default: false
   push:
     paths: [links.csv]
 
@@ -15,6 +19,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write      # lets a run start the next one
 
 jobs:
   scrape:
@@ -49,8 +54,10 @@ jobs:
           done
 
       - name: Scrape and upload
+        id: scrape
         env:
-          WORKERS: ${{ inputs.workers || '4' }}
+          WORKERS: ${{ inputs.workers || '2' }}
+          RETRY_FAILED: ${{ inputs.retry_failed }}
         run: python scrape.py
 
       - name: Keep a copy of the sheet
@@ -70,3 +77,10 @@ jobs:
           name: debug
           path: output/debug
           if-no-files-found: ignore
+
+      - name: Start the next run
+        if: steps.scrape.outputs.more == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKERS: ${{ inputs.workers || '2' }}
+        run: gh workflow run "Scrape profiles to Mega" --ref "$GITHUB_REF_NAME" -f workers="$WORKERS"
