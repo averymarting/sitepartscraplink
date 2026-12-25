@@ -7,7 +7,7 @@ from openpyxl import Workbook
 from playwright.async_api import async_playwright
 
 FOLDER = os.getenv("MEGA_FOLDER", "foodiesposts")
-FULL_PERCENT = float(os.getenv("FULL_PERCENT") or 95)  # switch account at this % used
+FULL_PERCENT = float(os.getenv("FULL_PERCENT") or 90)  # switch account at this % used
 WORKERS = int(os.getenv("WORKERS") or 4)
 BATCH = 20
 WAIT_MS = 15000    # wait per try, and pause before the next try
@@ -74,7 +74,23 @@ class Mega:
         self.used = {}      # remote -> bytes used
         self.limit = {}     # remote -> bytes allowed
         self.broken = set()
+        self.cleaned = set()  # bins already emptied in this run
+        self.sheet = None     # account that took the sheet last
         self.skipped = set()  # links with nothing to add to the sheet
+
+    def empty_bin(self, name):
+        """Permanently delete the account's rubbish bin, once per run.
+        Returns True if it was emptied just now."""
+        if name in self.cleaned:
+            return False
+        self.cleaned.add(name)
+        print(f"Emptying the rubbish bin on {name}", flush=True)
+        try:
+            rclone("cleanup", f"{name}:")
+        except subprocess.CalledProcessError:
+            return False
+        self.used.pop(name, None)   # read the usage again
+        return True
 
     def pick(self, size, preferred_email=""):
         """First account with room. Tries the row's previous account first."""
@@ -82,21 +98,27 @@ class Mega:
         for name in names:
             if name in self.broken:
                 continue
-            if name not in self.used:
-                try:
-                    about = json.loads(rclone("about", f"{name}:", "--json"))
-                    self.used[name] = about["used"]
-                    total = about.get("total") or 20 * 1024**3
-                    self.limit[name] = total * FULL_PERCENT / 100
-                    print(f"{name}: {about['used'] / total:.0%} used", flush=True)
-                except Exception:
-                    print(f"Skipping {name}: cannot read it", flush=True)
-                    self.broken.add(name)
-                    continue
+            try:
+                self.read_usage(name)
+                if self.used[name] + size > self.limit[name] and self.empty_bin(name):
+                    self.read_usage(name)
+            except Exception:
+                print(f"Skipping {name}: cannot read it", flush=True)
+                self.broken.add(name)
+                continue
             if self.used[name] + size <= self.limit[name]:
                 self.used[name] += size
                 return name
         return None
+
+    def read_usage(self, name):
+        if name in self.used:
+            return
+        about = json.loads(rclone("about", f"{name}:", "--json"))
+        total = about.get("total") or 20 * 1024**3
+        self.used[name] = about["used"]
+        self.limit[name] = total * FULL_PERCENT / 100
+        print(f"{name}: {about['used'] / total:.0%} used", flush=True)
 
     def upload(self, rows):
         """Upload each row's images and write the account email on the row.
@@ -118,10 +140,14 @@ class Mega:
                 listing = OUT / "upload_list.txt"
                 listing.write_text("".join(f"{f}\n" for _, files in items for f in files), encoding="utf-8")
                 try:
-                    rclone("copy", str(OUT), f"{name}:{FOLDER}", "--files-from", str(listing))
+                    rclone("copy", str(OUT), f"{name}:{FOLDER}", "--files-from", str(listing),
+                           "--mega-hard-delete")
                 except subprocess.CalledProcessError:
-                    print(f"{name} failed, trying the next account", flush=True)
-                    self.broken.add(name)
+                    if self.empty_bin(name):
+                        print(f"{name} failed, trying it again", flush=True)
+                    else:
+                        print(f"{name} failed, trying the next account", flush=True)
+                        self.broken.add(name)
                     pending += items
                     continue
                 for row, files in items:
@@ -140,35 +166,41 @@ def not_uploaded(row, reason):
 
 # ---------- Sheet ----------
 
-def load_previous(mega):
-    """Load old rows. Looks on the first account, then the others."""
-    first = next(iter(mega.accounts))
-    rclone("mkdir", f"{first}:{FOLDER}")
+def fetch(mega, filename):
+    """Download every copy of a file, from whichever accounts have it."""
+    copies = []
     for name in mega.accounts:
-        try:
-            files = rclone("lsf", f"{name}:", "-R", "--files-only",
-                           "--include", f"/{FOLDER}/scraped_data.csv")
-        except subprocess.CalledProcessError:
-            if name == first:
-                raise       # never start empty just because login failed
-            continue
-        if files.strip():
-            print(f"Continuing from the sheet on {name}", flush=True)
-            rclone("copyto", f"{name}:{FOLDER}/scraped_data.csv", str(OUT / "scraped_data.csv"))
-            with open(OUT / "scraped_data.csv", newline="", encoding="utf-8-sig") as f:
-                return {clean_link(r["link"]): r for r in csv.DictReader(f)}
-    print("No old sheet found, starting a new one", flush=True)
-    return {}
+        # a failed login stops the run, so an existing sheet is never missed
+        found = rclone("lsf", f"{name}:", "-R", "--files-only",
+                       "--include", f"/{FOLDER}/{filename}")
+        if found.strip():
+            local = OUT / f"{name}_{filename}"
+            rclone("copyto", f"{name}:{FOLDER}/{filename}", str(local))
+            print(f"Found {filename} on {name}", flush=True)
+            copies.append(local)
+    return copies
+
+
+def rank(r):
+    return (r.get("status") == "done" and bool(r.get("mega_account")), r.get("scraped_at") or "")
+
+
+def load_previous(mega):
+    """Combine all old sheets, so nothing is lost when the sheet moves."""
+    rows = {}
+    for path in fetch(mega, "scraped_data.csv"):
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                link = clean_link(r["link"])
+                if link not in rows or rank(r) > rank(rows[link]):
+                    rows[link] = r
+    return rows
 
 
 def load_skipped(mega):
     """Links that are not found or have no images, kept outside the sheet."""
-    first = next(iter(mega.accounts))
-    found = rclone("lsf", f"{first}:", "-R", "--files-only",
-                   "--include", f"/{FOLDER}/skipped_links.txt")
-    if found.strip():
-        rclone("copyto", f"{first}:{FOLDER}/skipped_links.txt", str(OUT / "skipped_links.txt"))
-        mega.skipped.update((OUT / "skipped_links.txt").read_text(encoding="utf-8").split())
+    for path in fetch(mega, "skipped_links.txt"):
+        mega.skipped.update(path.read_text(encoding="utf-8").split())
 
 
 def backfill(rows, mega):
@@ -210,9 +242,27 @@ def save(rows, mega):
         for cell in ws[ws.max_row]:
             cell.data_type = "s"  # never treat scraped text as a formula
     wb.save(OUT / "scraped_data.xlsx")
-    first = next(iter(mega.accounts))
-    for name in ("skipped_links.txt", "scraped_data.csv", "scraped_data.xlsx"):
-        rclone("copyto", str(OUT / name), f"{first}:{FOLDER}/{name}")
+    save_to_mega(mega)
+
+
+def save_to_mega(mega):
+    """Put the sheet on ONE account: the first one that accepts it."""
+    for name in sorted(mega.accounts, key=lambda n: n != mega.sheet) if mega.sheet else mega.accounts:
+        for retry in (False, True):
+            try:
+                for filename in ("skipped_links.txt", "scraped_data.csv", "scraped_data.xlsx"):
+                    # hard delete: replaced copies never go to the rubbish bin
+                    rclone("copyto", str(OUT / filename), f"{name}:{FOLDER}/{filename}",
+                           "--mega-hard-delete")
+            except subprocess.CalledProcessError:
+                if not retry and mega.empty_bin(name):
+                    continue
+                print(f"Cannot save the sheet on {name}, trying the next account", flush=True)
+                break
+            mega.sheet = name
+            print(f"Sheet saved on {name} ({mega.accounts[name]})", flush=True)
+            return
+    raise SystemExit("No account accepted the sheet. Download it from the run's 'sheet' artifact.")
 
 
 # ---------- Scraping ----------
